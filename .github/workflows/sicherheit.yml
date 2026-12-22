@@ -1,0 +1,103 @@
+# sicherheit.yml – automatische Sicherheitsprüfung bei jedem Push.
+#
+# Vorlage aus marko-vijeko/app-regeln (gemeinsam/vorlagen/sicherheit.yml), Regel dazu:
+# gemeinsam/SICHERHEIT.md, Abschnitte 2 und 3. In jedem Repo liegt dieselbe Datei unter
+# .github/workflows/sicherheit.yml; Änderungen zuerst an der Vorlage machen, dann verteilen.
+#
+# Drei Prüfungen, alle lesen nur und ändern nichts am Programm:
+#   1. gitleaks: steckt ein Schlüssel, Token oder Passwort im Code oder in der Versionsgeschichte?
+#   2. bandit:   typische Sicherheitsfehler in Python (nur, wenn das Repo Python-Dateien hat)
+#   3. semgrep:  typische Sicherheitsfehler in JavaScript/TypeScript (nur, wenn solche Dateien da sind)
+# Ob es Python oder JavaScript gibt, wird bei jedem Lauf neu geprüft. Kommt eine Sprache später
+# dazu, greift die Prüfung von selbst.
+#
+# Der Workflow startet keinen Build, nutzt keine Secrets und läuft getrennt von allen anderen
+# Workflows: Wird er rot, laufen Tests, Vorschau und TestFlight trotzdem weiter.
+name: Sicherheit
+
+on:
+  push:
+  # Von Hand startbar (GitHub zeigt den Knopf nur, wenn die Datei auf dem Standard-Branch liegt).
+  workflow_dispatch:
+
+# Nur lesen – der Workflow darf nichts ins Repo schreiben.
+permissions:
+  contents: read
+
+# Ein neuer Push bricht den alten Lauf auf demselben Branch ab. Das spart Rechenminuten, und es geht
+# nichts verloren, weil jeder Lauf die ganze Versionsgeschichte des Branches prüft.
+concurrency:
+  group: sicherheit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Was passiert bei Funden von bandit und semgrep?
+  #   ja   = Lauf wird rot (Standard)
+  #   nein = Funde stehen nur als Warnung im Lauf (für Repos mit alten Funden, bis die geklärt sind)
+  # gitleaks macht den Lauf immer rot.
+  CODE_FUNDE_ROT: "ja"
+  # Feste Versionen, damit nicht ungeprüft eine neue Fassung läuft.
+  GITLEAKS_VERSION: "8.30.1"
+  # Prüfsumme (SHA-256) der gitleaks-Datei. Beim Wechsel der Version mit ändern; sie steht beim
+  # Release in der Datei gitleaks_<Version>_checksums.txt (Zeile linux_x64).
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  BANDIT_VERSION: "1.9.4"
+  SEMGREP_VERSION: "1.190.0"
+
+jobs:
+  # Ein einziger Job statt drei, weil GitHub bei privaten Repos jeden Job auf volle Minuten aufrundet.
+  sicherheit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # ganze Versionsgeschichte, damit gitleaks auch alte Commits prüft
+          persist-credentials: false # Zugangstoken nicht auf der Platte liegen lassen
+
+      - name: gitleaks (Geheimnisse)
+        run: |
+          # Fertiges Programm vom Hersteller laden und mit der Prüfsumme oben vergleichen,
+          # damit kein verändertes Programm läuft.
+          datei="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -sSfL --retry 3 -o "$datei" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${datei}" | sha256sum -c -
+          tar -xzf "$datei" -C "$RUNNER_TEMP" gitleaks
+          # --redact: Fundstellen unkenntlich machen, damit ein Geheimnis nicht im Protokoll landet.
+          "$RUNNER_TEMP/gitleaks" git --redact --verbose .
+
+      # „!cancelled()“: Die Code-Prüfungen laufen auch dann, wenn gitleaks etwas gefunden hat.
+      - name: Welche Sprachen gibt es hier?
+        id: sprachen
+        if: ${{ !cancelled() }}
+        run: |
+          # Zählt die Dateien je Sprache; die nächsten Schritte laufen nur bei mehr als 0.
+          echo "python=$(git ls-files '*.py' | wc -l)" >> "$GITHUB_OUTPUT"
+          echo "javascript=$(git ls-files '*.js' '*.jsx' '*.mjs' '*.cjs' '*.ts' '*.tsx' | wc -l)" >> "$GITHUB_OUTPUT"
+
+      - name: bandit (Python)
+        if: ${{ !cancelled() && steps.sprachen.outputs.python > 0 }}
+        run: |
+          pipx install --quiet "bandit==${BANDIT_VERSION}"
+          # -ll: nur mittlere und hohe Stufe. Rückgabe 0 = sauber, 1 = Funde, alles andere = Fehler.
+          ergebnis=0
+          bandit -r . -ll || ergebnis=$?
+          if [ "$ergebnis" -eq 1 ] && [ "$CODE_FUNDE_ROT" = "nein" ]; then
+            echo "::warning title=bandit::Funde im Python-Code, siehe Protokoll dieses Schritts."
+          else
+            exit "$ergebnis"
+          fi
+
+      - name: semgrep (JavaScript/TypeScript)
+        if: ${{ !cancelled() && steps.sprachen.outputs.javascript > 0 }}
+        run: |
+          pipx install --quiet "semgrep==${SEMGREP_VERSION}"
+          # Offene Regelsätze, ohne Konto und ohne Nutzungsdaten (--metrics=off). Der Code bleibt auf
+          # dem Rechner von GitHub. --error: Rückgabe 1 bei Funden, höhere Zahlen sind echte Fehler.
+          ergebnis=0
+          semgrep scan --config p/javascript --config p/typescript --metrics=off --error . || ergebnis=$?
+          if [ "$ergebnis" -eq 1 ] && [ "$CODE_FUNDE_ROT" = "nein" ]; then
+            echo "::warning title=semgrep::Funde im JavaScript-/TypeScript-Code, siehe Protokoll dieses Schritts."
+          else
+            exit "$ergebnis"
+          fi
