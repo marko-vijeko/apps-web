@@ -1,0 +1,18 @@
+# dependabot.yml – GitHub schlägt einmal pro Woche Updates vor, jeweils als Pull Request.
+# Nichts wird von selbst übernommen.
+#
+# Vorlage aus marko-vijeko/app-regeln (gemeinsam/vorlagen/dependabot.yml), Regel dazu:
+# gemeinsam/SICHERHEIT.md, Abschnitt 3. Im Repo liegt die Datei unter .github/dependabot.yml.
+#
+# Wichtig: GitHub liest diese Datei nur auf dem Standard-Branch des Repos.
+version: 2
+updates:
+  # Bausteine der GitHub-Workflows (z. B. actions/checkout) – gilt für jedes Repo.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # Alle Vorschläge einer Woche in einem einzigen Pull Request sammeln.
+      actions:
+        patterns: ["*"]

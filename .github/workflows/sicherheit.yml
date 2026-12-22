@@ -4,12 +4,14 @@
 # gemeinsam/SICHERHEIT.md, Abschnitte 2 und 3. In jedem Repo liegt dieselbe Datei unter
 # .github/workflows/sicherheit.yml; Änderungen zuerst an der Vorlage machen, dann verteilen.
 #
-# Drei Prüfungen, alle lesen nur und ändern nichts am Programm:
-#   1. gitleaks: steckt ein Schlüssel, Token oder Passwort im Code oder in der Versionsgeschichte?
-#   2. bandit:   typische Sicherheitsfehler in Python (nur, wenn das Repo Python-Dateien hat)
-#   3. semgrep:  typische Sicherheitsfehler in JavaScript/TypeScript (nur, wenn solche Dateien da sind)
-# Ob es Python oder JavaScript gibt, wird bei jedem Lauf neu geprüft. Kommt eine Sprache später
-# dazu, greift die Prüfung von selbst.
+# Fünf Prüfungen, alle lesen nur und ändern nichts am Programm:
+#   1. gitleaks:  steckt ein Schlüssel, Token oder Passwort im Code oder in der Versionsgeschichte?
+#   2. bandit:    typische Sicherheitsfehler im eigenen Python-Code
+#   3. semgrep:   typische Sicherheitsfehler im eigenen JavaScript-/TypeScript-Code
+#   4. npm audit: bekannte Lücken (Stufe „high“ und „critical“) in fremden npm-Paketen
+#   5. pip-audit: bekannte Lücken in fremden Python-Paketen
+# 2 bis 5 laufen nur, wenn das Repo passende Dateien hat. Das wird bei jedem Lauf neu geprüft: Kommt
+# eine Sprache oder Paketliste später dazu, greift die Prüfung von selbst.
 #
 # Der Workflow startet keinen Build, nutzt keine Secrets und läuft getrennt von allen anderen
 # Workflows: Wird er rot, laufen Tests, Vorschau und TestFlight trotzdem weiter.
@@ -31,11 +33,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Was passiert bei Funden von bandit und semgrep?
+  # Was passiert bei Funden der Prüfungen 2 bis 5?
   #   ja   = Lauf wird rot (Standard)
   #   nein = Funde stehen nur als Warnung im Lauf (für Repos mit alten Funden, bis die geklärt sind)
   # gitleaks macht den Lauf immer rot.
-  CODE_FUNDE_ROT: "ja"
+  FUNDE_ROT: "ja"
   # Feste Versionen, damit nicht ungeprüft eine neue Fassung läuft.
   GITLEAKS_VERSION: "8.30.1"
   # Prüfsumme (SHA-256) der gitleaks-Datei. Beim Wechsel der Version mit ändern; sie steht beim
@@ -43,6 +45,7 @@ env:
   GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
   BANDIT_VERSION: "1.9.4"
   SEMGREP_VERSION: "1.190.0"
+  PIP_AUDIT_VERSION: "2.10.1"
 
 jobs:
   # Ein einziger Job statt drei, weil GitHub bei privaten Repos jeden Job auf volle Minuten aufrundet.
@@ -66,38 +69,82 @@ jobs:
           # --redact: Fundstellen unkenntlich machen, damit ein Geheimnis nicht im Protokoll landet.
           "$RUNNER_TEMP/gitleaks" git --redact --verbose .
 
-      # „!cancelled()“: Die Code-Prüfungen laufen auch dann, wenn gitleaks etwas gefunden hat.
-      - name: Welche Sprachen gibt es hier?
-        id: sprachen
+      # „!cancelled()“: Die weiteren Prüfungen laufen auch dann, wenn eine frühere etwas gefunden hat.
+      - name: Was gibt es hier zu prüfen?
+        id: dateien
         if: ${{ !cancelled() }}
         run: |
-          # Zählt die Dateien je Sprache; die nächsten Schritte laufen nur bei mehr als 0.
+          # Zählt die Dateien je Art; die nächsten Schritte laufen nur bei mehr als 0.
           echo "python=$(git ls-files '*.py' | wc -l)" >> "$GITHUB_OUTPUT"
           echo "javascript=$(git ls-files '*.js' '*.jsx' '*.mjs' '*.cjs' '*.ts' '*.tsx' | wc -l)" >> "$GITHUB_OUTPUT"
+          echo "npm=$(git ls-files 'package-lock.json' '**/package-lock.json' | wc -l)" >> "$GITHUB_OUTPUT"
+          echo "pip=$(git ls-files 'requirements*.txt' '**/requirements*.txt' | wc -l)" >> "$GITHUB_OUTPUT"
 
       - name: bandit (Python)
-        if: ${{ !cancelled() && steps.sprachen.outputs.python > 0 }}
+        if: ${{ !cancelled() && steps.dateien.outputs.python > 0 }}
         run: |
           pipx install --quiet "bandit==${BANDIT_VERSION}"
-          # -ll: nur mittlere und hohe Stufe. Rückgabe 0 = sauber, 1 = Funde, alles andere = Fehler.
+          # -ll: nur mittlere und hohe Stufe. Tests bleiben außen vor (wie bei semgrep), weil sie nicht
+          # ausgeliefert werden und mit Absicht schlechte Eingaben enthalten.
+          # Rückgabe 0 = sauber, 1 = Funde, alles andere = Fehler.
           ergebnis=0
-          bandit -r . -ll || ergebnis=$?
-          if [ "$ergebnis" -eq 1 ] && [ "$CODE_FUNDE_ROT" = "nein" ]; then
+          bandit -r . -ll -x '*/tests/*' || ergebnis=$?
+          if [ "$ergebnis" -eq 1 ] && [ "$FUNDE_ROT" = "nein" ]; then
             echo "::warning title=bandit::Funde im Python-Code, siehe Protokoll dieses Schritts."
           else
             exit "$ergebnis"
           fi
 
       - name: semgrep (JavaScript/TypeScript)
-        if: ${{ !cancelled() && steps.sprachen.outputs.javascript > 0 }}
+        if: ${{ !cancelled() && steps.dateien.outputs.javascript > 0 }}
         run: |
           pipx install --quiet "semgrep==${SEMGREP_VERSION}"
           # Offene Regelsätze, ohne Konto und ohne Nutzungsdaten (--metrics=off). Der Code bleibt auf
           # dem Rechner von GitHub. --error: Rückgabe 1 bei Funden, höhere Zahlen sind echte Fehler.
           ergebnis=0
           semgrep scan --config p/javascript --config p/typescript --metrics=off --error . || ergebnis=$?
-          if [ "$ergebnis" -eq 1 ] && [ "$CODE_FUNDE_ROT" = "nein" ]; then
+          if [ "$ergebnis" -eq 1 ] && [ "$FUNDE_ROT" = "nein" ]; then
             echo "::warning title=semgrep::Funde im JavaScript-/TypeScript-Code, siehe Protokoll dieses Schritts."
           else
             exit "$ergebnis"
+          fi
+
+      - name: npm audit (bekannte Lücken in npm-Paketen)
+        if: ${{ !cancelled() && steps.dateien.outputs.npm > 0 }}
+        run: |
+          # Liest nur die Paketliste (--package-lock-only), installiert also nichts.
+          # --omit=dev: Werkzeuge, die nur beim Entwickeln gebraucht werden, zählen nicht.
+          funde=0
+          while IFS= read -r liste; do
+            echo "== $liste"
+            ordner="$(dirname "$liste")"
+            # Fehlt die Zusammenfassung, war die Abfrage selbst kaputt (z. B. Netz) – das ist immer rot.
+            (cd "$ordner" && npm audit --omit=dev --package-lock-only --json || true) > "$RUNNER_TEMP/npm.json"
+            jq -e '.metadata.vulnerabilities' "$RUNNER_TEMP/npm.json"
+            anzahl="$(jq '.metadata.vulnerabilities | .high + .critical' "$RUNNER_TEMP/npm.json")"
+            if [ "$anzahl" -gt 0 ]; then
+              funde=1
+              (cd "$ordner" && npm audit --omit=dev --package-lock-only) || true
+            fi
+          done < <(git ls-files 'package-lock.json' '**/package-lock.json')
+          if [ "$funde" -eq 1 ] && [ "$FUNDE_ROT" = "nein" ]; then
+            echo "::warning title=npm audit::Bekannte Lücken (high/critical) in npm-Paketen, siehe Protokoll dieses Schritts."
+          else
+            exit "$funde"
+          fi
+
+      - name: pip-audit (bekannte Lücken in Python-Paketen)
+        if: ${{ !cancelled() && steps.dateien.outputs.pip > 0 }}
+        run: |
+          pipx install --quiet "pip-audit==${PIP_AUDIT_VERSION}"
+          # Rückgabe 0 = sauber, 1 = Funde (oder Paketliste nicht lesbar, Grund steht im Protokoll).
+          funde=0
+          while IFS= read -r liste; do
+            echo "== $liste"
+            pip-audit -r "$liste" --progress-spinner off || funde=1
+          done < <(git ls-files 'requirements*.txt' '**/requirements*.txt')
+          if [ "$funde" -eq 1 ] && [ "$FUNDE_ROT" = "nein" ]; then
+            echo "::warning title=pip-audit::Bekannte Lücken in Python-Paketen, siehe Protokoll dieses Schritts."
+          else
+            exit "$funde"
           fi
