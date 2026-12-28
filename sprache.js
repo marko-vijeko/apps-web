@@ -1,7 +1,7 @@
 // Zeigt die Sprache aus ?lang=…, sonst die Sprache des Geräts, sonst Englisch.
 // Erlaubt ist jede Sprache, für die es auf der Seite einen Abschnitt (data-lang) gibt – so kann eine
 // Seite Französisch haben (Datenschutz, seit 04.11.2026), während eine andere es noch nicht hat.
-// Sprungmarken (#4ears, #krise …) zeigen auf data-anker in der sichtbaren Sprache.
+// Sprungmarken (#myday, #krise …) zeigen auf data-anker in der sichtbaren Sprache.
 (function () {
   var aus = new URLSearchParams(location.search).get('lang');
   var geraet = (navigator.language || 'en').slice(0, 2);
